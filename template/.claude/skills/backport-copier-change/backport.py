@@ -42,40 +42,41 @@ Verbs (all print JSON on stdout; errors go to stderr with exit 1):
   pr-body --pr N --chain F --body-file B   scan, merge in whatever anyone else changed in the PR's
                                     description since it was posted, and print the command that
                                     replaces it
-  ci --repo OWNER/NAME --sha SHA     wait for every push and pull_request CI run on SHA, then for
-                                    every one of their jobs to report completed, and list each
-                                    job's conclusion, and any job that never started, with
-                                    GitHub's reason, and any run that failed before creating a job
-  ai-review --repo R --pr N         wait for every AI reviewer the repo configures (one module
-                                    per reviewer in ai_reviewers/) to give its verdict on the
-                                    PR's latest commit: clean, flagged or skipped, settled when
-                                    everything a flagged review found has since been fixed or
-                                    answered, or head_not_reviewed when a reviewer stays quiet about
-                                    a new head (with its own note under held_back when it says it is
-                                    out of allowance, and its check run on the head under check when
-                                    that finished without a review; while its check or its comments
-                                    say a review is running, this keeps waiting).
-                                    changed_since_last_review counts only the branch's own
-                                    commits, not a merge of the default branch;
-                                    a flagged reviewer's entry lists its open findings (id, type,
-                                    path, line, url, body_text), read through the pr-comments skill
-  review-watch --chain F --branch B --checkouts DIR [--settled SHA ...]
-                                    ai-review across every chain PR at once (each found by branch B,
-                                    its checkout at DIR/<name>): wait while a review is running or
-                                    a reviewer's next review is due at a known time, and stop as soon
-                                    as any PR needs the agent (outcome needs_action) or every PR is
-                                    clean, settled or at a --settled head (all_quiet), printing each
-                                    PR's state: waiting, quiet, held (with until) or needs_action
+  ci --repo OWNER/NAME --sha SHA     wait for every CI run on SHA through the repo's wait-for-ci
+                                    task; on a failed job, list the failed jobs, any job that never
+                                    started, with GitHub's reason, and any run that failed before
+                                    creating a job
+  ai-review --repo R --pr N --checkout DIR [--read-reply ID ...]
+                                    wait for the AI reviewer to be done with the PR's latest commit through
+                                    the repo's wait-for-ai-review task, and print its verdict: reviewed,
+                                    ignored, flagged, check_completed, no_review_of_head or running (see
+                                    .config/taskfiles/scripts/wait_for_ai_review.py). A head that went
+                                    unreviewed also gets last_reviewed and changed_since_last_review, which
+                                    counts only the branch's own commits, not a merge of the default branch.
+                                    to_read leaves out the replies given as --read-reply
+  pause --repo R --pr N --checkout DIR
+                                    post each configured AI reviewer's pause command on the PR (through
+                                    the pr-comments skill) and wait until the reviewer confirms it in a
+                                    comment posted or edited since; a reviewer the PR's description
+                                    tells to skip it is reported ignored and not paused
+  review-watch --chain F --branch B --checkouts DIR [--settled SHA ...] [--read-reply ID ...]
+                                    the same verdict across every chain PR at once (each found by branch
+                                    B, its checkout at DIR/<name>): wait while a reviewer is at work or can
+                                    still start on a new head, and stop as soon as any PR needs the agent
+                                    (outcome needs_action; a reply to read counts even at a --settled head)
+                                    or every PR is reviewed, ignored or at a --settled head (all_quiet),
+                                    printing each PR's state: waiting, quiet or needs_action, and the open
+                                    threads at a --settled head
   status --chain F --branch B       a snapshot of every chain PR, waiting on nothing: its head, CI
                                     checks passed, pending and failed, each AI reviewer's check, and
                                     what awaits an answer (inline threads, top-level comments and
                                     review bodies), for a status message to quote
-  merge-command --repo R --pr N --checkout DIR
-                                    refuse while the PR's branch is behind its base; else the
-                                    commands that mark the draft ready and merge it the way the
-                                    repo allows, in order, for the agent to run one by one
-  tag --repo R --pr N               wait for the PR to merge and for a tag on its merge
-                                    commit (the tag-on-merge workflow) and print it
+  merge-command --repo R --pr N     the commands that mark the draft ready and merge it the way
+                                    the repo allows, with auto-merge where the repo allows it, in
+                                    order, for the agent to run one by one
+  tag --repo R --pr N               wait for the PR to merge through the repo's wait-for-ci task,
+                                    failing with its result line if it doesn't, then for a tag on
+                                    its merge commit (the tag-on-merge workflow) and print it
   delete-branch --repo R --branch B --checkout DIR --chain F --downstream DIR ...
                                     delete a template repo's merged branch, on GitHub and locally,
                                     once every repo generated from it records no commit only it holds
@@ -98,7 +99,6 @@ codespace's own repository.
 """
 
 import argparse
-import datetime
 import difflib
 import json
 import os
@@ -109,6 +109,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -133,13 +134,23 @@ class TransientError(FailError):
     pass
 
 
-def _attempt(*, cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _env_without_tokens() -> dict[str, str]:
     env = dict(os.environ)
     _ = env.pop("GITHUB_TOKEN", None)
     _ = env.pop("GH_TOKEN", None)
+    return env
+
+
+def _attempt(*, cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(  # noqa: S603 # argv lists, never a shell; the variable parts come from this script's own CLI arguments
-            cmd, cwd=cwd, capture_output=True, text=True, env=env, check=False, timeout=SUBPROCESS_TIMEOUT_SECONDS
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            env=_env_without_tokens(),
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired as e:
         # transient, so a wait counts it as one failed check and tries again
@@ -453,6 +464,31 @@ def _install_claude_packages(checkout: Path) -> bool:
     return True
 
 
+def _remote_default_branch(checkout: Path) -> str:
+    """Ask origin which branch is its default now.
+
+    The cached origin/HEAD that `_default_branch` reads is set when the clone is made and no fetch refreshes it, so
+    in a long-lived clone (the originating repo's, which `checkout --worktree-of` uses) it can still name a default
+    branch that was renamed and deleted since.
+    """
+    for line in _git("ls-remote", "--symref", "origin", "HEAD", cwd=checkout).splitlines():
+        if line.startswith("ref: refs/heads/"):
+            return line.removeprefix("ref: refs/heads/").split("\t", 1)[0]
+    raise FailError(f"origin of {checkout} reports no default branch (git ls-remote --symref origin HEAD)")
+
+
+def _fetch_default(*, checkout: Path, default: str) -> None:
+    """Fetch origin's default branch into origin/<default>, whatever the checkout's fetch mapping says, and cache it.
+
+    A plain `git fetch origin`, or a fetch of the branch by name, updates origin/<default> only when
+    `remote.origin.fetch` maps it. A clone made with --single-branch, or one whose mapping was narrowed later, doesn't,
+    which would leave the base of a new branch on an old commit, or without origin/<default> at all.
+    Pointing origin/HEAD at it keeps every later verb's `_default_branch` on the same branch.
+    """
+    _ = _git("fetch", "--quiet", "origin", f"+refs/heads/{default}:refs/remotes/origin/{default}", cwd=checkout)
+    _ = _git("remote", "set-head", "origin", default, cwd=checkout)
+
+
 def _add_worktree(*, source: Path, path: Path, branch: str, default: str) -> None:
     if path.exists():
         raise FailError(f"{path} already exists; reuse it or pick another --path")
@@ -472,7 +508,8 @@ def cmd_checkout(a: argparse.Namespace) -> dict[str, Any]:
         source = Path(a.worktree_of)
         path = Path(a.path)
         _ = _git("fetch", "--quiet", "origin", cwd=source)
-        default = _default_branch(source)
+        default = _remote_default_branch(source)
+        _fetch_default(checkout=source, default=default)
         _add_worktree(source=source, path=path, branch=a.branch, default=default)
     else:
         path = Path(a.path)
@@ -485,7 +522,8 @@ def cmd_checkout(a: argparse.Namespace) -> dict[str, Any]:
             raise FailError(f"{path} does not exist; pass --repo to clone it")
         else:
             _ = _run(cmd=["gh", "repo", "clone", a.repo, str(path)])
-        default = _default_branch(path)
+        default = _remote_default_branch(path)
+        _fetch_default(checkout=path, default=default)
         if _has_ref(checkout=path, ref=f"refs/heads/{a.branch}"):
             _ = _git("switch", a.branch, cwd=path)
         elif _has_ref(checkout=path, ref=f"refs/remotes/origin/{a.branch}"):
@@ -655,7 +693,10 @@ def _require_no_leaks(*, checkout: Path, branch: str, default: str, chain_file: 
 def cmd_push(a: argparse.Namespace) -> dict[str, Any]:
     checkout = Path(a.checkout)
     branch = _git("symbolic-ref", "--short", "HEAD", cwd=checkout).strip()
-    default = _default_branch(checkout)
+    # origin's default now, not the cached origin/HEAD, which may name a default branch renamed since: the guard and
+    # the leak scan's range both need the current one
+    default = _remote_default_branch(checkout)
+    _fetch_default(checkout=checkout, default=default)
     if branch == default:
         raise FailError(f"refusing to push the default branch {branch}")
     _require_no_leaks(checkout=checkout, branch=branch, default=default, chain_file=a.chain)
@@ -913,99 +954,140 @@ def _wait[T](*, timeout: int, interval: int, what: str, probe: Callable[[], T | 
         time.sleep(min(interval, remaining))
 
 
-CI_EVENTS = {"push", "pull_request", "pull_request_target"}
-# a push starts its push runs and, with a PR open, its pull_request runs within seconds of each other
-LATE_RUN_SECONDS = 30
+SECONDS_PER_MINUTE = 60
+# the conclusions wait_for_ci.py (.config/taskfiles/scripts/) counts as a failed job, so the breakdown lists the jobs
+# its verdict failed on and no others, such as a neutral one
+FAILED_JOB_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale"})
+# a waiting task stops polling at its deadline, but the gh calls of the poll it started just before can still be running:
+# in wait_for_ai_review.py that is up to 5 minutes for read.py and 30 seconds for each of its other calls
+TASK_OVERRUN_SECONDS = 600
+
+
+def _run_waiting_task(*, task: str, variables: dict[str, str], timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run one of the repo's tasks that wait on GitHub, whose own deadline is at most `timeout` seconds away.
+
+    It runs from the originating repo's root, where this helper is always run, since a template checkout may carry an
+    older copy of the task.
+    """
+    cmd = ["task", task, *(f"{name}={value}" for name, value in variables.items())]
+    try:
+        completed = subprocess.run(  # noqa: S603 # argv list, never a shell; the variable parts come from this script's own CLI arguments
+            cmd,
+            capture_output=True,
+            text=True,
+            env=_env_without_tokens(),
+            check=False,
+            timeout=timeout + TASK_OVERRUN_SECONDS,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise TransientError(f"{' '.join(cmd)} was still running {TASK_OVERRUN_SECONDS}s past its deadline") from e
+    if not completed.stdout.strip():
+        message = f"{' '.join(cmd)} printed no result:\n{completed.stderr.strip()}"
+        if "HTTP 404" in completed.stderr:
+            raise FailError(message)
+        # review-watch looks once a minute, and a look doesn't try again by itself, so one failed look isn't the end
+        raise TransientError(message)
+    return completed
+
+
+def _wait_for_ci(*, repo: str, timeout: int, pr: str | None = None, sha: str | None = None) -> tuple[str, int]:
+    """Run the repo's `wait-for-ci` task against another repo's PR or commit and return its result line and exit code.
+
+    The task's script (.config/taskfiles/scripts/wait_for_ci.py) documents every result line.
+    """
+    variables = {"REPO": repo, "DEADLINE_MINUTES": f"{timeout / SECONDS_PER_MINUTE:g}"}
+    if pr is not None:
+        variables["PR"] = pr
+    if sha is not None:
+        variables["SHA"] = sha
+    completed = _run_waiting_task(task="wait-for-ci", variables=variables, timeout=timeout)
+    return completed.stdout.strip().splitlines()[-1], completed.returncode
 
 
 def cmd_ci(a: argparse.Namespace) -> dict[str, Any]:
-    """Wait for every CI run on a commit, whatever its event, and report each job's conclusion.
+    """Wait for every CI run on a commit through `wait-for-ci`, then tell real failures from jobs that never started.
 
-    With a PR open, a repo whose CI also runs on pull_request may skip most push-run jobs as duplicates, and some
-    jobs (such as a tagged-template check) run only on the PR, while another repo's CI runs only on push. So rather
-    than guess which events will run, this takes every push and pull_request run that appears for the commit, and
-    judges by all of them together.
+    `wait-for-ci` stops at the first failed job, so the breakdown covers the jobs finished by then. When reading it
+    keeps failing, the verdict still stands, with `breakdown_error` in place of the lists. Any outcome other than a pass
+    or a failed job (a timeout, an unreachable GitHub, an unknown commit) is an error.
     """
-    # gh filters runs by commit only on the full SHA
-    if re.fullmatch(r"[0-9a-f]{40}", a.sha) is None:
-        raise FailError(f"--sha must be a full 40-character commit SHA, such as push prints, not {a.sha!r}")
-
-    def find_runs() -> list[int] | None:
-        # filtered by GitHub, so no run for the commit can scroll out of a page of the repo's newest runs
-        runs = _gh_json(
-            "run", "list", "--repo", a.repo, "--commit", a.sha, "--limit", "100", "--json", "databaseId,event"
+    # wait-for-ci expands an abbreviated SHA by itself, but the breakdown's `gh run list --commit` matches only the full
+    # one, so it is resolved here once, whatever length a full SHA has
+    sha = _wait(
+        timeout=300,
+        interval=15,
+        what=f"GitHub to resolve {a.sha} in {a.repo}",
+        probe=lambda: _run(cmd=["gh", "api", f"repos/{a.repo}/commits/{a.sha}", "--jq", ".sha"]).strip(),
+    )
+    line, exit_code = _wait_for_ci(repo=a.repo, timeout=a.timeout, sha=sha)
+    if exit_code == 0:
+        return {"result": line, "passed": True}
+    if not line.startswith("CHECKS_FAILED"):
+        raise FailError(f"waiting for CI on {sha} in {a.repo}: {line}")
+    try:
+        breakdown = _wait(
+            timeout=300,
+            interval=15,
+            what=f"the jobs of {sha}'s runs",
+            probe=lambda: _ci_failure_breakdown(repo=a.repo, sha=sha),
         )
-        ids = [r["databaseId"] for r in runs if r["event"] in CI_EVENTS]
-        return ids or None
+    except FailError as e:
+        return {"result": line, "passed": False, "breakdown_error": str(e)}
+    return {"result": line, "passed": False, **breakdown}
 
-    run_ids = _wait(timeout=600, interval=15, what=f"a CI run for {a.sha}", probe=find_runs)
-    first_seen = time.monotonic()
 
-    # a run can report completed while some of its jobs still say in_progress, so wait on the jobs themselves, and on
-    # every run, since one commit can trigger several workflows and events
-    def finished() -> list[dict[str, Any]] | None:
-        nonlocal run_ids
-        run_ids = sorted({*run_ids, *(find_runs() or [])})
-        views = [
-            _gh_json(
-                "run", "view", str(run_id), "--repo", a.repo, "--json", "status,conclusion,jobs,url,workflowName,event"
-            )
-            for run_id in run_ids
-        ]
-        for view in views:
-            if view["status"] != "completed":
-                return None
-            if [j for j in view["jobs"] if j["status"] != "completed"]:
-                return None
-        if time.monotonic() - first_seen < LATE_RUN_SECONDS:
-            return None
-        return views
+def _ci_failure_breakdown(*, repo: str, sha: str) -> dict[str, Any]:
+    """List the failed jobs, the jobs that never started and the runs that failed without a job.
 
-    views = _wait(timeout=a.timeout, interval=30, what=f"the CI runs for {a.sha} to finish", probe=finished)
-    jobs = [
-        {"workflow": v["workflowName"], "event": v["event"], "name": j["name"], "conclusion": j["conclusion"]}
-        for v in views
-        for j in v["jobs"]
-    ]
-    # a job that failed without running a single step never got a runner (a spent Actions budget, say), so there is
-    # nothing in the code to fix
-    not_started = [j["name"] for v in views for j in v["jobs"] if j["conclusion"] == "failure" and not j["steps"]]
+    Each job comes with its run's ID, which `gh run rerun` takes: a job name alone can repeat across workflows.
+    """
+    runs = _gh_json("run", "list", "--repo", repo, "--commit", sha, "--limit", "100", "--json", "databaseId")
+    failed: list[dict[str, Any]] = []
+    not_started: list[dict[str, Any]] = []
+    failed_runs: list[str] = []
+    for run in runs:
+        run_id = run["databaseId"]
+        view = _gh_json("run", "view", str(run_id), "--repo", repo, "--json", "status,conclusion,jobs,url")
+        if _failed_before_any_job(view):
+            failed_runs.append(view["url"])
+        for job in view["jobs"]:
+            if job["status"] != "completed":
+                continue
+            if job["conclusion"] not in FAILED_JOB_CONCLUSIONS:
+                continue
+            entry = {"name": job["name"], "run_id": run_id}
+            # a job that failed without running a single step never got a runner (a spent Actions budget, say), so
+            # there is nothing in the code to fix
+            if job["conclusion"] == "failure":
+                if not job["steps"]:
+                    not_started.append(entry)
+                    continue
+            failed.append(entry)
     reasons: set[str] = set()
-    if not_started:
-        for run_id in run_ids:
-            reasons.update(_failure_annotations(repo=a.repo, run_id=run_id))
-    failed = [j["name"] for j in jobs if j["conclusion"] not in {"success", "skipped"} and j["name"] not in not_started]
-    failed_runs = _jobless_failed_runs(views)
+    for run_id in sorted({entry["run_id"] for entry in not_started}):
+        reasons.update(_failure_annotations(repo=repo, run_id=run_id))
     return {
-        "events": sorted({v["event"] for v in views}),
-        "runs": [
-            {"id": run_id, "event": v["event"], "url": v["url"], "conclusion": v["conclusion"]}
-            for run_id, v in zip(run_ids, views, strict=True)
-        ],
-        "passed": not failed and not not_started and not failed_runs,
         "failed_jobs": failed,
         "failed_runs": failed_runs,
         "not_started_jobs": not_started,
         "not_started_reasons": sorted(reasons),
-        "jobs": jobs,
     }
 
 
-def _jobless_failed_runs(views: list[dict[str, Any]]) -> list[str]:
-    """List the URL of each run that failed before creating a single job, such as one with an invalid workflow file.
+def _failed_before_any_job(view: dict[str, Any]) -> bool:
+    """Whether a run ended without creating a single job, such as on an invalid workflow file or awaiting approval.
 
-    Such a run has no job to put in failed_jobs, so without this it would count as passed.
+    Such a run has no job to put in failed_jobs, so without this it would go unreported.
     """
-    urls: list[str] = []
-    for view in views:
-        if view["jobs"]:
-            continue
-        if view["conclusion"] == "success":
-            continue
-        if view["conclusion"] == "skipped":
-            continue
-        urls.append(view["url"])
-    return urls
+    if view["jobs"]:
+        return False
+    if view["status"] != "completed":
+        return False
+    if view["conclusion"] == "success":
+        return False
+    if view["conclusion"] == "skipped":
+        return False
+    return True
 
 
 def _failure_annotations(*, repo: str, run_id: int) -> list[str]:
@@ -1013,75 +1095,6 @@ def _failure_annotations(*, repo: str, run_id: int) -> list[str]:
     text = _run(cmd=["gh", "run", "view", str(run_id), "--repo", repo])
     __, __, annotations = text.partition("\nANNOTATIONS\n")
     return [line.removeprefix("X ").strip() for line in annotations.splitlines() if line.startswith("X ")]
-
-
-def _pr_review_state(*, repo: str, pr: str, reviewers: list[ModuleType]) -> dict[str, Any]:
-    """Read the PR's head, when its last commit was made, and each reviewer's bodies and last reviewed commit.
-
-    Review and comment bodies are kept apart, oldest first: a review of the head is a verdict even in wording a
-    reviewer module does not know, while a comment (a walkthrough, a summary) may still be waiting to be refreshed.
-    """
-    view = _gh_json("pr", "view", pr, "--repo", repo, "--json", "headRefOid,reviews,commits")
-    # gh pr view leaves out when a comment was last edited, and a note in a comment the reviewer rewrites in place
-    # (such as when its next review is available) counts from that edit, not from now
-    pages = _gh_json("api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr}/comments")
-    bodies: dict[str, dict[str, list[str]]] = {r.NAME: {"reviews": [], "comments": []} for r in reviewers}
-    comments: dict[str, list[dict[str, str]]] = {r.NAME: [] for r in reviewers}
-    last_reviewed: dict[str, str | None] = {r.NAME: None for r in reviewers}
-    review_requested_at: dict[str, str | None] = {r.NAME: None for r in reviewers}
-    for item in sorted(view["reviews"], key=lambda i: i.get("submittedAt") or ""):
-        for reviewer in reviewers:
-            if not reviewer.LOGIN.search(item["author"]["login"]):
-                continue
-            bodies[reviewer.NAME]["reviews"].append(item["body"])
-            if not item.get("commit"):
-                continue
-            if not item["body"]:
-                # a review with no text is the reviewer answering a thread, not a review of that commit
-                continue
-            last_reviewed[reviewer.NAME] = item["commit"]["oid"]
-    for item in sorted((c for page in pages for c in page), key=lambda i: i["created_at"]):
-        for reviewer in reviewers:
-            if not reviewer.LOGIN.search(item["user"]["login"]):
-                if reviewer.asks_for_review(item["body"]):
-                    review_requested_at[reviewer.NAME] = item["created_at"]
-                continue
-            bodies[reviewer.NAME]["comments"].append(item["body"])
-            comments[reviewer.NAME].append({"body": item["body"], "edited_at": item["updated_at"]})
-    return {
-        "head": view["headRefOid"],
-        "head_committed_at": view["commits"][-1]["committedDate"],
-        "bodies": bodies,
-        "comments": comments,
-        "last_reviewed": last_reviewed,
-        "review_requested_at": review_requested_at,
-        "checks": _head_checks(repo=repo, head=view["headRefOid"], reviewers=reviewers),
-    }
-
-
-def _head_checks(*, repo: str, head: str, reviewers: list[ModuleType]) -> dict[str, dict[str, str] | None]:
-    """Find each reviewer's newest check run on the head commit, or None for a reviewer that has none there.
-
-    A reviewer asked to review the same commit again starts another run, and the newest is its current state. Runs
-    are ordered by id, which GitHub assigns increasing when it creates a run: a queued run has no started_at yet, and
-    ordering by that would put an older finished run ahead of it. The check's own title and summary go to the agent as
-    they are, so no wording of them is matched here.
-    """
-    runs = _gh_json("api", "--paginate", "--slurp", f"repos/{repo}/commits/{head}/check-runs")
-    checks: dict[str, dict[str, str] | None] = {r.NAME: None for r in reviewers}
-    for run in sorted((r for page in runs for r in page["check_runs"]), key=lambda r: r["id"]):
-        for reviewer in reviewers:
-            if run["name"] != reviewer.CHECK_NAME:
-                continue
-            output = run.get("output") or {}
-            checks[reviewer.NAME] = {
-                "status": run["status"],
-                "conclusion": run.get("conclusion") or "",
-                "completed_at": run.get("completed_at") or "",
-                "title": output.get("title") or "",
-                "summary": output.get("summary") or "",
-            }
-    return checks
 
 
 def _summed_count(*, total: str | None, count: str) -> str:
@@ -1168,88 +1181,6 @@ def _merge_resolution_counts(*, checkout: Path, merge: str) -> list[tuple[str, s
     return [(name, str(added), str(removed)) for name, (added, removed) in counts.items()]
 
 
-def _quiet_on_head(*, reviewer: ModuleType, state: dict[str, Any], checkout: Path) -> dict[str, Any] | None:
-    """Give a verdict for a reviewer that reviewed this PR before but has stayed quiet about its latest commit.
-
-    A reviewer can leave a small follow-up commit unreviewed without saying so, or say that it is out of allowance or
-    still reviewing. Once its module's quiet period has passed since that commit reached the PR (or since the PR last
-    asked the reviewer for a review, if later), the verdict reports
-    the silence, with the reviewer's own note under held_back when it left one, and the agent judges from the changes
-    since the last reviewed commit whether to wait for the review, ask for one, or go on.
-    """
-    last = state["last_reviewed"][reviewer.NAME]
-    if last is None:
-        return None
-    committed = datetime.datetime.fromisoformat(state["head_committed_at"]).timestamp()
-    # a commit can be made long before it is pushed (a round of review fixes goes up together), so its own date can
-    # make a reviewer that hasn't started yet look quiet; count from when this wait first saw it, or from the newest
-    # request for a review, if either is later
-    started = max(committed, state["head_first_seen_at"])
-    requested_at = state["review_requested_at"][reviewer.NAME]
-    if requested_at is not None:
-        started = max(started, datetime.datetime.fromisoformat(requested_at).timestamp())
-    quiet = time.time() - started
-    if quiet < reviewer.QUIET_AFTER_SECONDS:
-        return None
-    # a note older than the quiet period is left over from a review that never replaced its comment
-    reviewing_since = reviewer.reviewing_since(state["comments"][reviewer.NAME])
-    if reviewing_since is not None:
-        if time.time() - reviewing_since.timestamp() < reviewer.QUIET_AFTER_SECONDS:
-            return None
-    return {
-        "verdict": "head_not_reviewed",
-        "last_reviewed": last,
-        "minutes_since_head_commit": int((time.time() - committed) // 60),
-        "held_back": reviewer.held_back(state["comments"][reviewer.NAME]),
-        "changed_since_last_review": _changes_since(checkout=checkout, since=last, head=state["head"]),
-    }
-
-
-def _unreviewed_by_check(
-    *, reviewer: ModuleType, check: dict[str, str], state: dict[str, Any], checkout: Path
-) -> dict[str, Any] | None:
-    """Give a verdict from a reviewer's finished check on the head when no review of the head gives one.
-
-    A successful check means a review ran, and its review body can trail the check by a few seconds, so that is
-    waited on; once the module's quiet period has passed with still no body, a person has to read the PR. Any other
-    conclusion (neutral, skipped, cancelled, failure) means the head went unreviewed, for a reason such as a rate
-    limit that the check's title and summary give in the reviewer's own words. That makes the verdict skipped for a
-    reviewer that never reviewed this PR, else head_not_reviewed. While the reviewer's own comment says a review is
-    running, though, that review's check is about to replace this one, so that is waited on too, for as long as the
-    module's quiet period after the comment says so; and likewise a review someone asked for after this check finished.
-    """
-    if check["conclusion"] == "success":
-        completed = datetime.datetime.fromisoformat(check["completed_at"]).timestamp()
-        if time.time() - completed < reviewer.QUIET_AFTER_SECONDS:
-            return None
-        return {"verdict": "unrecognized", "check": check}
-    # a review asked for again shows as running in the reviewer's comment a moment before its new check run exists;
-    # a note older than the quiet period is left over from a review that never replaced its comment
-    reviewing_since = reviewer.reviewing_since(state["comments"][reviewer.NAME])
-    if reviewing_since is not None:
-        if time.time() - reviewing_since.timestamp() < reviewer.QUIET_AFTER_SECONDS:
-            return None
-    requested_at = state["review_requested_at"][reviewer.NAME]
-    if requested_at is not None:
-        requested = datetime.datetime.fromisoformat(requested_at).timestamp()
-        if requested > datetime.datetime.fromisoformat(check["completed_at"]).timestamp():
-            if time.time() - requested < reviewer.QUIET_AFTER_SECONDS:
-                return None
-    held_back = reviewer.held_back(state["comments"][reviewer.NAME])
-    last = state["last_reviewed"][reviewer.NAME]
-    if last is None:
-        return {"verdict": "skipped", "check": check, "held_back": held_back}
-    committed = datetime.datetime.fromisoformat(state["head_committed_at"]).timestamp()
-    return {
-        "verdict": "head_not_reviewed",
-        "last_reviewed": last,
-        "minutes_since_head_commit": int((time.time() - committed) // 60),
-        "check": check,
-        "held_back": held_back,
-        "changed_since_last_review": _changes_since(checkout=checkout, since=last, head=state["head"]),
-    }
-
-
 def enabled_reviewers(*, checkout: Path, names: list[str]) -> list[ModuleType]:
     if names:
         known = {r.NAME: r for r in REVIEWERS}
@@ -1261,89 +1192,164 @@ def enabled_reviewers(*, checkout: Path, names: list[str]) -> list[ModuleType]:
 
 
 PR_COMMENTS_READ = Path(__file__).resolve().parent.parent / "pr-comments" / "read.py"
-_FINDING_KEYS = ("id", "type", "path", "line", "url", "body_text")
+PR_COMMENTS_POST = Path(__file__).resolve().parent.parent / "pr-comments" / "post.py"
+_ISSUE_COMMENT_ID = re.compile(r"#issuecomment-(\d+)")
+# how long a reviewer's check run may take to appear on a new head (the wait-for-ai-review task's own default)
+REVIEW_GRACE_SECONDS = 600
 
 
-def _reviewer_findings(*, repo: str, pr: str, checkout: Path, reviewer: ModuleType) -> list[dict[str, Any]]:
-    """List the reviewer's open threads on the PR, read through the pr-comments skill from the checkout.
+def _wait_for_ai_review(*, repo: str, pr: str, grace_seconds: float, timeout: float) -> dict[str, Any]:
+    """Run the repo's `wait-for-ai-review` task on a PR and return the verdict it prints.
 
-    The checkout is the working directory, so each thread's line maps to its HEAD; the read script picks its own
-    credentials, the stored login first.
+    The task's script (.config/taskfiles/scripts/wait_for_ai_review.py) documents every verdict and key. With both
+    limits 0 it takes one look and doesn't wait.
     """
-    threads = json.loads(_run(cmd=[str(PR_COMMENTS_READ), pr, "--repo", repo], cwd=checkout))
-    findings: list[dict[str, Any]] = []
-    for thread in threads:
-        if not reviewer.LOGIN.search(thread["author"]):
+    completed = _run_waiting_task(
+        task="wait-for-ai-review",
+        variables={
+            "REPO": repo,
+            "PR": pr,
+            "GRACE_MINUTES": f"{grace_seconds / SECONDS_PER_MINUTE:g}",
+            "DEADLINE_MINUTES": f"{timeout / SECONDS_PER_MINUTE:g}",
+        },
+        timeout=grace_seconds + timeout,
+    )
+    return json.loads(completed.stdout)
+
+
+def _head_unreviewed(report: dict[str, Any]) -> bool:
+    """Return whether the reviewer is done with the head, or never started on it, without having reviewed it.
+
+    A `check_completed` whose check run succeeded is a reviewed head: the review left a body, since marked read. With
+    any other conclusion (a rate limit, a pause) the check run finished without a review.
+    """
+    if report["verdict"] == "no_review_of_head":
+        return True
+    if report["verdict"] != "check_completed":
+        return False
+    for reviewer in report["reviewers"]:
+        if reviewer["check_run"]["conclusion"] != "success":
+            return True
+    return False
+
+
+def _last_reviewed_commit(*, report: dict[str, Any], checkout: Path) -> str | None:
+    """Return the commit of the newest review with a body that a reviewer left on the PR, or None without one.
+
+    A review that found nothing leaves no review on GitHub, so this can be an older commit than the last one reviewed.
+    The changes counted from it are then too many, never too few.
+    """
+    logins = {f"{reviewer['slug']}[bot]" for reviewer in report["reviewers"]}
+    entries = json.loads(
+        _run(cmd=[str(PR_COMMENTS_READ), str(report["pr"]), "--repo", report["repo"], "--all"], cwd=checkout)
+    )
+    reviews: list[dict[str, Any]] = []
+    for entry in entries:
+        if entry["type"] != "pulls/reviews":
             continue
-        findings.append({key: thread[key] for key in _FINDING_KEYS})
-    return findings
+        if entry["author"] not in logins:
+            continue
+        reviews.append(entry)
+    if not reviews:
+        return None
+    return max(reviews, key=lambda e: e["created_at"])["original_commit_id"]
 
 
-def _add_findings(*, result: dict[str, Any], repo: str, pr: str, checkout: Path, reviewer: ModuleType) -> None:
-    """List a flagged reviewer's open findings, and call it settled when none is left open.
+def _for_the_chain(*, report: dict[str, Any], checkout: Path, read_replies: set[int]) -> dict[str, Any]:
+    """Return the task's report with what only a backport needs to act on it.
 
-    A finding drops out of the open list once it is resolved, or once the user's reply has the last word in it, so a
-    flagged review with no open finding left has nothing more to act on.
+    Replies the agent already read (--read-reply) are left out of `to_read`, since nothing else clears one that needs
+    no answer. A head that went unreviewed gets `last_reviewed` and `changed_since_last_review`, from which the agent
+    judges whether it needs a review at all.
     """
-    try:
-        findings = _reviewer_findings(repo=repo, pr=pr, checkout=checkout, reviewer=reviewer)
-    except FailError as e:
-        # the verdict stands; the agent reads the threads itself
-        result["findings_error"] = str(e)
-        return
-    result["findings"] = findings
-    if not findings:
-        result["verdict"] = "settled"
-
-
-class _PrReviews:
-    """Every configured reviewer's verdict on one PR's head, kept between probes of a wait.
-
-    A verdict holds only for the head it was reached on, so a push mid-wait sends every reviewer back to classify.
-    """
-
-    def __init__(self, *, repo: str, pr: str, checkout: Path, reviewers: list[ModuleType]) -> None:
-        self.repo = repo
-        self.pr = pr
-        self.checkout = checkout
-        self.reviewers = reviewers
-        self.verdicts: dict[str, dict[str, Any]] = {}
-        self.latest: dict[str, dict[str, list[str]]] = {}
-        self.comments: dict[str, list[dict[str, str]]] = {}
-        self.head = ""
-        self.head_first_seen_at = 0.0
-
-    def probe(self) -> dict[str, Any] | None:
-        # the PR's verdict once every reviewer has one on its current head, else None to keep waiting. Every verdict is
-        # worked out afresh: on the same head, a review asked for again can start, finish or add findings
-        state = _pr_review_state(repo=self.repo, pr=self.pr, reviewers=self.reviewers)
-        if state["head"] != self.head:
-            self.head = state["head"]
-            self.head_first_seen_at = time.time()
-        state["head_first_seen_at"] = self.head_first_seen_at
-        self.latest.update(state["bodies"])
-        self.comments = state["comments"]
-        self.verdicts = {}
-        for reviewer in self.reviewers:
-            result = _reviewer_verdict(
-                reviewer=reviewer, state=state, repo=self.repo, pr=self.pr, checkout=self.checkout
-            )
-            if result is not None:
-                self.verdicts[reviewer.NAME] = result
-        if len(self.verdicts) < len(self.reviewers):
-            return None
-        return {"verdict": _overall_verdict(self.verdicts), "head": self.head, "reviewers": self.verdicts}
+    result = {**report, "to_read": [reply for reply in report["to_read"] if reply["reply_id"] not in read_replies]}
+    if not _head_unreviewed(report):
+        return result
+    last = _last_reviewed_commit(report=report, checkout=checkout)
+    if last is None:
+        return {**result, "last_reviewed": None, "changed_since_last_review": None}
+    changes = _changes_since(checkout=checkout, since=last, head=report["head"])
+    return {**result, "last_reviewed": last, "changed_since_last_review": changes}
 
 
 def cmd_ai_review(a: argparse.Namespace) -> dict[str, Any]:
+    report = _wait_for_ai_review(repo=a.repo, pr=a.pr, grace_seconds=REVIEW_GRACE_SECONDS, timeout=a.timeout)
+    return _for_the_chain(report=report, checkout=Path(a.checkout), read_replies=set(a.read_reply))
+
+
+def cmd_pause(a: argparse.Namespace) -> dict[str, Any]:
+    """Post each configured AI reviewer's pause command on the PR and wait until the reviewer confirms it.
+
+    A push that reaches a reviewer before it has acted on the command is still reviewed, so only a confirmation
+    makes the next push safe. A confirmation counts only when the reviewer posted or edited it after the command:
+    a "paused" note left from an earlier pause may since have been resumed.
+    """
     reviewers = enabled_reviewers(checkout=Path(a.checkout), names=a.reviewer)
-    if not reviewers:
-        return {"verdict": "none_configured", "reviewers": {}}
-    reviews = _PrReviews(repo=a.repo, pr=a.pr, checkout=Path(a.checkout), reviewers=reviewers)
+    pr_body = _gh_json("pr", "view", a.pr, "--repo", a.repo, "--json", "body")["body"]
+    outcomes: dict[str, str] = {}
+    for reviewer in reviewers:
+        # it leaves no review on such a PR anyway, and might answer the command with one
+        if reviewer.ignored(pr_body):
+            outcomes[reviewer.NAME] = "ignored"
+            continue
+        posted_at = _post_pause(repo=a.repo, pr=a.pr, reviewer=reviewer)
+        outcomes[reviewer.NAME] = _wait(
+            timeout=a.timeout,
+            interval=15,
+            what=f"{reviewer.NAME} to confirm the pause on PR {a.pr}",
+            probe=lambda reviewer=reviewer, posted_at=posted_at: _pause_confirmed(
+                repo=a.repo, pr=a.pr, reviewer=reviewer, posted_at=posted_at
+            ),
+        )
+    return {"reviewers": outcomes}
+
+
+def _post_pause(*, repo: str, pr: str, reviewer: ModuleType) -> str:
+    body_file = Path("tmp") / f"backport-pause-{repo.replace('/', '-')}-{pr}-{reviewer.NAME}.md"
+    body_file.parent.mkdir(exist_ok=True)
+    _ = body_file.write_text(reviewer.PAUSE_COMMAND + "\n")
+    posted = _run(cmd=[str(PR_COMMENTS_POST), "--pr", pr, "--repo", repo, "--body-file", str(body_file)])
+    # post.py exited 0, so the command is most likely posted even when its output can't be read
+    unreadable = (
+        f"post.py printed no comment URL for the pause command ({posted!r}), but the command may already be posted:"
+        " check the PR before running pause again, which would post it twice"
+    )
+    lines = posted.splitlines()
+    if not lines:
+        raise FailError(unreadable)
+    posted_line = lines[0]
+    match = _ISSUE_COMMENT_ID.search(posted_line)
+    if match is None:
+        raise FailError(unreadable)
     try:
-        return _wait(timeout=a.timeout, interval=60, what=f"every AI reviewer on PR {a.pr}", probe=reviews.probe)
+        return _wait(
+            timeout=300,
+            interval=15,
+            what=f"when pause comment {match.group(1)} was posted",
+            probe=lambda: _run(
+                cmd=["gh", "api", f"repos/{repo}/issues/comments/{match.group(1)}", "--jq", ".created_at"]
+            ).strip(),
+        )
     except FailError as e:
-        raise _review_timeout(error=e, reviewers=reviewers, verdicts=reviews.verdicts, latest=reviews.latest) from e
+        raise FailError(
+            f"the pause command is posted ({posted_line}), but reading when failed: {e}. Running pause again would post"
+            f" it twice: wait for {reviewer.NAME}'s confirmation on the PR instead"
+        ) from e
+
+
+def _pause_confirmed(*, repo: str, pr: str, reviewer: ModuleType, posted_at: str) -> str | None:
+    pages = _gh_json("api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr}/comments")
+    for page in pages:
+        for comment in page:
+            if not reviewer.LOGIN.search(comment["user"]["login"]):
+                continue
+            # GitHub's timestamps share one format, so comparing them as text orders them. They have whole seconds, and a
+            # reply can't come within the command's own second, so an edit in that second predates the command's effect
+            if comment["updated_at"] <= posted_at:
+                continue
+            if reviewer.confirms_pause(comment["body"]):
+                return "paused"
+    return None
 
 
 def _chain_prs(*, chain: dict[str, Any], branch: str) -> list[tuple[str, str | None]]:
@@ -1361,55 +1367,62 @@ def _chain_prs(*, chain: dict[str, Any], branch: str) -> list[tuple[str, str | N
     return found
 
 
-_QUIET_VERDICTS = frozenset({"clean", "settled"})
-_UNREVIEWED_VERDICTS = frozenset({"head_not_reviewed", "skipped"})
+# no check run is on the head, though one can still appear while the head is new
+_NO_CHECK_RUN_VERDICTS = frozenset({"no_review_of_head", "ignored"})
+_QUIET_VERDICTS = frozenset({"reviewed", "ignored"})
 
 
-def _watched_pr(*, reviews: _PrReviews, result: dict[str, Any] | None, settled: set[str]) -> dict[str, Any]:
-    """Sort one PR into what review-watch does about it: wait, leave it, or stop for the agent.
+@dataclass(kw_only=True)
+class _WatchedPr:
+    repo: str
+    pr: str
+    checkout: Path
+    head: str = ""
+    # time.monotonic() when this watch first saw the head
+    head_first_seen_at: float = 0.0
 
-    `waiting`: a reviewer is still reviewing the head, or hasn't started yet. `quiet`: clean, settled, or a head the
-    agent already settled (--settled). `held`: every reviewer that isn't quiet left the head unreviewed, and each one's
-    own note says when its next review is available; `until` is the soonest. `needs_action`: anything else, such as a
-    finding, a review nobody can read, or an unreviewed head with no time for its next review (including one whose
-    time has come), so a finding is never held behind another reviewer's countdown.
+
+def _has_unread_reply(*, report: dict[str, Any], read_replies: set[int]) -> bool:
+    for reply in report["to_read"]:
+        if reply["reply_id"] not in read_replies:
+            return True
+    return False
+
+
+def _look_at_pr(*, watched: _WatchedPr, settled: set[str], read_replies: set[int]) -> dict[str, Any]:
+    """Take one look at a PR and sort it into what review-watch does about it: wait, leave it, or stop for the agent.
+
+    `waiting`: a reviewer is at work on the head or on a reply, or can still start on a head this new. `quiet`:
+    reviewed with nothing open, told to skip the PR, or a head the agent already settled (--settled), whose verdict and
+    open threads are listed all the same, so that one raised since then can be seen. `needs_action`:
+    anything else, an unreviewed head included, and a reply to read at any head, since settling a head says nothing
+    about a reply in a thread.
     """
-    entry: dict[str, Any] = {"pr": reviews.pr, "head": reviews.head}
-    # a settled or waived head is quiet whatever its reviewers are doing, even one that never starts a review
-    if reviews.head in settled:
-        return {**entry, "state": "quiet", "result": result}
-    if result is None:
-        return {**entry, "state": "waiting"}
-    entry["result"] = result
-    if result["verdict"] in _QUIET_VERDICTS:
-        return {**entry, "state": "quiet"}
-    until = _held_until(reviews=reviews, verdicts=result["reviewers"])
-    if until is None:
-        return {**entry, "state": "needs_action"}
-    return {**entry, "state": "held", "until": until.isoformat()}
+    report = _wait_for_ai_review(repo=watched.repo, pr=watched.pr, grace_seconds=0, timeout=0)
+    if report["head"] != watched.head:
+        watched.head = report["head"]
+        watched.head_first_seen_at = time.monotonic()
+    entry = {"pr": watched.pr, "head": watched.head}
+    if not _has_unread_reply(report=report, read_replies=read_replies):
+        if watched.head in settled:
+            # it doesn't stop the watch: a comment the user chose to skip stays open, so it would stop on it every time
+            return {**entry, "state": "quiet", "verdict": report["verdict"], "open_threads": report["open_threads"]}
+        if report["verdict"] == "running":
+            return {**entry, "state": "waiting", "waiting_on": report["waiting_on"]}
+        if report["verdict"] in _NO_CHECK_RUN_VERDICTS:
+            if time.monotonic() - watched.head_first_seen_at < REVIEW_GRACE_SECONDS:
+                return {**entry, "state": "waiting", "waiting_on": "a check run to appear on the head"}
+        if report["verdict"] in _QUIET_VERDICTS:
+            return {**entry, "state": "quiet"}
+    result = _for_the_chain(report=report, checkout=watched.checkout, read_replies=read_replies)
+    return {**entry, "state": "needs_action", "result": result}
 
 
-def _held_until(*, reviews: _PrReviews, verdicts: dict[str, dict[str, Any]]) -> datetime.datetime | None:
-    # the soonest time a held-back reviewer's next review is due, or None when any reviewer needs the agent now
-    times: list[datetime.datetime] = []
-    for reviewer in reviews.reviewers:
-        verdict = verdicts[reviewer.NAME]["verdict"]
-        if verdict in _QUIET_VERDICTS:
-            continue
-        if verdict not in _UNREVIEWED_VERDICTS:
-            return None
-        available_at = reviewer.allowance_returns_at(reviews.comments[reviewer.NAME])
-        if available_at is None:
-            return None
-        times.append(available_at)
-    return min(times)
-
-
-def _chain_reviews(*, a: argparse.Namespace) -> tuple[list[_PrReviews], list[str]]:
-    # each chain PR whose repo configures a reviewer, then the repos with no PR yet
+def _watched_prs(*, a: argparse.Namespace) -> tuple[list[_WatchedPr], list[str]]:
+    # each chain PR, then the repos with no PR yet
     chain = json.loads(Path(a.chain).read_text())
     no_pr: list[str] = []
-    watched: list[_PrReviews] = []
+    watched: list[_WatchedPr] = []
     for repo, pr in _chain_prs(chain=chain, branch=a.branch):
         if pr is None:
             no_pr.append(repo)
@@ -1417,26 +1430,31 @@ def _chain_reviews(*, a: argparse.Namespace) -> tuple[list[_PrReviews], list[str
         checkout = Path(a.checkouts) / repo.split("/", 1)[1]
         if not checkout.is_dir():
             raise FailError(f"no checkout of {repo} at {checkout}; check it out there first (Step 3)")
-        reviewers = enabled_reviewers(checkout=checkout, names=a.reviewer)
-        if reviewers:
-            watched.append(_PrReviews(repo=repo, pr=pr, checkout=checkout, reviewers=reviewers))
+        watched.append(_WatchedPr(repo=repo, pr=pr, checkout=checkout))
     return watched, no_pr
 
 
 def cmd_review_watch(a: argparse.Namespace) -> dict[str, Any]:
-    watched, no_pr = _chain_reviews(a=a)
+    watched, no_pr = _watched_prs(a=a)
     settled = set(a.settled)
+    read_replies = set(a.read_reply)
     report: dict[str, dict[str, Any]] = {}
 
     def probe() -> dict[str, Any] | None:
-        for reviews in watched:
-            report[reviews.repo] = _watched_pr(reviews=reviews, result=reviews.probe(), settled=settled)
+        failed_look: TransientError | None = None
+        for pr in watched:
+            try:
+                report[pr.repo] = _look_at_pr(watched=pr, settled=settled, read_replies=read_replies)
+            except TransientError as e:
+                report[pr.repo] = {"pr": pr.pr, "state": "unavailable", "error": str(e)}
+                failed_look = e
         states = [entry["state"] for entry in report.values()]
         if "needs_action" in states:
             return {"outcome": "needs_action", "prs": report, "no_pr": no_pr}
+        if failed_look is not None:
+            # only now, so that one PR's failed look doesn't hold back what another PR needs
+            raise failed_look
         if "waiting" in states:
-            return None
-        if "held" in states:
             return None
         return {"outcome": "all_quiet", "prs": report, "no_pr": no_pr}
 
@@ -1466,15 +1484,26 @@ def _check_state(check: dict[str, Any]) -> str:
     return "passed"
 
 
+def _reviewer_check_runs(*, repo: str, head: str) -> dict[str, dict[str, Any]]:
+    pages = _gh_json("api", "--paginate", "--slurp", f"repos/{repo}/commits/{head}/check-runs")
+    names_by_slug = {reviewer.APP_SLUG: reviewer.NAME for reviewer in REVIEWERS}
+    return {
+        names_by_slug[run["app"]["slug"]]: run
+        for page in pages
+        for run in page["check_runs"]
+        if run["app"]["slug"] in names_by_slug
+    }
+
+
 def _pr_status(*, repo: str, pr: str) -> dict[str, Any]:
     view = _gh_json("pr", "view", pr, "--repo", repo, "--json", "url,state,isDraft,headRefOid,statusCheckRollup")
-    reviewer_checks = {r.CHECK_NAME: r.NAME for r in REVIEWERS if r.CHECK_NAME is not None}
+    reviewer_runs = _reviewer_check_runs(repo=repo, head=view["headRefOid"])
+    # by link, since another app's check, or a commit status, can have the same name
+    reviewer_run_links = {run["details_url"] for run in reviewer_runs.values()}
     checks: dict[str, list[str]] = {"passed": [], "pending": [], "failed": []}
-    reviewers: dict[str, str] = {}
     for check in view["statusCheckRollup"]:
         name = check.get("name") or check.get("context") or ""
-        if name in reviewer_checks:
-            reviewers[reviewer_checks[name]] = f"{check.get('status')} {check.get('conclusion') or ''}".strip()
+        if check.get("detailsUrl") in reviewer_run_links:
             continue
         checks[_check_state(check)].append(name)
     # read.py's default output is everything that awaits an answer: inline threads, top-level comments, review bodies
@@ -1489,7 +1518,15 @@ def _pr_status(*, repo: str, pr: str) -> dict[str, Any]:
         "draft": view["isDraft"],
         "head": view["headRefOid"],
         "checks": {"passed": len(checks["passed"]), "pending": checks["pending"], "failed": checks["failed"]},
-        "reviewer_checks": reviewers,
+        "reviewer_checks": {
+            reviewer: {
+                "status": run["status"],
+                "conclusion": run["conclusion"],
+                "title": run["output"]["title"],
+                "started_at": run["started_at"],
+            }
+            for reviewer, run in reviewer_runs.items()
+        },
         "to_answer": to_answer,
     }
 
@@ -1505,54 +1542,6 @@ def cmd_status(a: argparse.Namespace) -> dict[str, Any]:
     return {"branch": a.branch, "prs": prs}
 
 
-def _reviewer_verdict(
-    *, reviewer: ModuleType, state: dict[str, Any], repo: str, pr: str, checkout: Path
-) -> dict[str, Any] | None:
-    check = state["checks"][reviewer.NAME]
-    if check is not None and check["status"] != "completed":
-        # its check says a review of the head is running, even one asked for again on a head it already reviewed
-        return None
-    bodies = state["bodies"][reviewer.NAME]
-    result = reviewer.classify(reviews=bodies["reviews"], comments=bodies["comments"], head=state["head"])
-    if result is None and check is not None:
-        result = _unreviewed_by_check(reviewer=reviewer, check=check, state=state, checkout=checkout)
-    if result is None and check is None:
-        result = _quiet_on_head(reviewer=reviewer, state=state, checkout=checkout)
-    if result is None:
-        return None
-    if result["verdict"] == "flagged":
-        _add_findings(result=result, repo=repo, pr=pr, checkout=checkout, reviewer=reviewer)
-    return result
-
-
-def _review_timeout(
-    *,
-    error: FailError,
-    reviewers: list[ModuleType],
-    verdicts: dict[str, dict[str, Any]],
-    latest: dict[str, dict[str, list[str]]],
-) -> FailError:
-    # only reviewers with no review of the head are still waiting, so "no allowance left" in their last review
-    # footer is the likely reason
-    waiting = [r for r in reviewers if r.NAME not in verdicts]
-    used_up = [r.NAME for r in waiting if r.allowance_used_up(latest.get(r.NAME, {}).get("reviews", []))]
-    note = ""
-    if used_up:
-        note = f"; out of review allowance: {', '.join(used_up)}"
-    return FailError(
-        f"{error}. Still waiting on {', '.join(r.NAME for r in waiting)}{note}. Verdicts so far: {json.dumps(verdicts)}"
-    )
-
-
-def _overall_verdict(verdicts: dict[str, dict[str, Any]]) -> str:
-    # the most serious verdict wins: a finding, then a review nobody could read, then a skipped review
-    found = {result["verdict"] for result in verdicts.values()}
-    for verdict in ("flagged", "unrecognized", "skipped", "head_not_reviewed", "settled"):
-        if verdict in found:
-            return verdict
-    return "clean"
-
-
 def cmd_merge_command(a: argparse.Namespace) -> dict[str, Any]:
     settings = _gh_json("repo", "view", a.repo, "--json", "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed")
     # whether the branch has a merge queue is only readable through `gh api`; if it has one, gh says so and the method
@@ -1563,18 +1552,16 @@ def cmd_merge_command(a: argparse.Namespace) -> dict[str, Any]:
         merge = f"gh pr merge {a.pr} --repo {a.repo} --rebase"
     else:
         merge = f"gh pr merge {a.pr} --repo {a.repo} --merge"
-    pr = _gh_json("pr", "view", a.pr, "--repo", a.repo, "--json", "isDraft,state,baseRefName,headRefName,headRefOid")
+    # `gh repo view --json` has no auto-merge field. With auto-merge, `tag` waits through wait-for-ci, which names what
+    # holds a merge that doesn't come (a required review, a ruleset, a conflict that turned auto-merge off).
+    auto_merge = _gh_json("api", f"repos/{a.repo}", "--jq", "{allowed: (.allow_auto_merge == true)}")["allowed"]
+    if auto_merge:
+        merge += " --auto"
+    # whether a branch behind its base may merge is the repo's rule (an up-to-date requirement or a merge queue), which
+    # GitHub enforces on every merge; `tag` reports a merge it holds back
+    pr = _gh_json("pr", "view", a.pr, "--repo", a.repo, "--json", "isDraft,state")
     if pr["state"] != "OPEN":
         raise FailError(f"PR {a.pr} is already {pr['state'].lower()}; there is nothing to merge")
-    checkout = Path(a.checkout)
-    base = pr["baseRefName"]
-    _ = _git("fetch", "--quiet", "origin", base, pr["headRefName"], cwd=checkout)
-    behind_by = int(_git("rev-list", "--count", f"{pr['headRefOid']}..origin/{base}", cwd=checkout))
-    if behind_by:
-        raise FailError(
-            f"PR {a.pr}'s branch is {behind_by} commit(s) behind {base}, so CI never ran on what the merge would "
-            f"produce: run update-branch on {checkout}, ci on the new head, then the pre-merge check again"
-        )
     draft = pr["isDraft"]
     # `tag` confirms the merge afterwards, since gh pr merge can succeed without printing anything
     steps = [merge]
@@ -1582,20 +1569,17 @@ def cmd_merge_command(a: argparse.Namespace) -> dict[str, Any]:
         steps.insert(0, f"gh pr ready {a.pr} --repo {a.repo}")
     return {
         "draft": draft,
+        "auto_merge": auto_merge,
         "commands": [f"env -u GITHUB_TOKEN -u GH_TOKEN {step}" for step in steps],
     }
 
 
 def cmd_tag(a: argparse.Namespace) -> dict[str, Any]:
-    def merged() -> str | None:
-        view = _gh_json("pr", "view", a.pr, "--repo", a.repo, "--json", "state,mergeCommit")
-        if view["state"] == "CLOSED":
-            raise FailError(f"PR {a.pr} was closed without merging")
-        if view["state"] != "MERGED":
-            return None
-        return view["mergeCommit"]["oid"]
-
-    merge_sha = _wait(timeout=a.timeout, interval=30, what=f"PR {a.pr} to merge", probe=merged)
+    line, _ = _wait_for_ci(repo=a.repo, timeout=a.timeout, pr=a.pr)
+    # wait-for-ci also exits 0 on a PR that passed CI but hasn't merged, such as one held by a required review
+    if line != "MERGED":
+        raise FailError(f"PR {a.pr} in {a.repo} has not merged: {line}")
+    merge_sha = _gh_json("pr", "view", a.pr, "--repo", a.repo, "--json", "mergeCommit")["mergeCommit"]["oid"]
     if a.merge_only:
         return {"merge_commit": merge_sha, "tag": None}
 
@@ -1701,10 +1685,16 @@ def _default_to_switch_to(checkout: Path) -> str:
     return default
 
 
-def _require_branch_pushed(*, checkout: Path, branch: str) -> None:
-    if not _has_ref(checkout=checkout, ref=f"refs/remotes/origin/{branch}"):
-        return
-    unpushed = _git("log", "--oneline", f"origin/{branch}..{branch}", cwd=checkout).strip()
+def _require_branch_pushed(*, checkout: Path, branch: str, merged_head: str) -> None:
+    # compare against the merged head, which the caller confirmed is the remote tip: a missing or stale origin/<branch>
+    # says nothing about which local commits are published
+    fetch = _attempt(cmd=["git", "fetch", "--quiet", "origin", branch], cwd=checkout)
+    if fetch.returncode != 0:
+        raise FailError(
+            f"git fetch origin {branch} failed in {checkout}, so its local commits can't be checked against the merged"
+            f" head; nothing was deleted:\n{fetch.stderr.strip()}"
+        )
+    unpushed = _git("log", "--oneline", f"{merged_head}..{branch}", cwd=checkout).strip()
     if unpushed:
         raise FailError(
             f"{branch} in {checkout} has commits not on origin, which deleting it would drop; nothing was deleted:\n"
@@ -1716,7 +1706,7 @@ def _delete_branch(*, checkout: Path, branch: str, merged_head: str) -> bool:
     has_local = _has_ref(checkout=checkout, ref=f"refs/heads/{branch}")
     switch_to = None
     if has_local:
-        _require_branch_pushed(checkout=checkout, branch=branch)
+        _require_branch_pushed(checkout=checkout, branch=branch, merged_head=merged_head)
         if _git("symbolic-ref", "--short", "HEAD", cwd=checkout).strip() == branch:
             switch_to = _default_to_switch_to(checkout)
     # the lease refuses the delete if a push moved the branch after _require_remote_tip_merged looked
@@ -1836,6 +1826,9 @@ def cmd_update_branch(a: argparse.Namespace) -> dict[str, Any]:
         if dirty:
             raise FailError(f"{checkout} has uncommitted changes:\n" + "\n".join(dirty))
         _ = _git("fetch", "--quiet", "origin", cwd=checkout)
+        # origin's default now, not the cached origin/HEAD, which may name a default branch renamed since
+        default = _remote_default_branch(checkout)
+        _fetch_default(checkout=checkout, default=default)
         unpushed = ""
         if _has_ref(checkout=checkout, ref=f"origin/{a.branch}"):
             unpushed = _git("log", "--oneline", f"origin/{a.branch}..HEAD", cwd=checkout).strip()
@@ -1981,7 +1974,8 @@ def _add_checkout_verbs(add: AddVerb) -> None:
 def _add_github_verbs(add: AddVerb) -> None:
     for name, fn, default_timeout in (
         ("ci", cmd_ci, 3600),
-        ("ai-review", cmd_ai_review, 5400),
+        ("ai-review", cmd_ai_review, 1500),
+        ("pause", cmd_pause, 600),
         ("merge-command", cmd_merge_command, 0),
         ("tag", cmd_tag, 7200),
     ):
@@ -2002,17 +1996,19 @@ def _add_github_verbs(add: AddVerb) -> None:
             sp.add_argument(
                 "--merge-only", action="store_true", help="return once merged; for a repo that does not tag on merge"
             )
-        if name == "merge-command":
-            sp.add_argument(
-                "--checkout", required=True, help="a local checkout of the repo, to check the branch against its base"
-            )
         if name == "ai-review":
+            sp.add_argument("--checkout", required=True, help="a local checkout of the repo, on the PR's branch")
+            sp.add_argument("--read-reply", action="append", default=[], type=int, metavar="ID", help=_READ_REPLY_HELP)
+        if name == "pause":
             sp.add_argument(
-                "--checkout", default=".", help="a local checkout of the repo, to see which reviewers it configures"
+                "--checkout", required=True, help="a local checkout of the repo, to see which reviewers it configures"
             )
             sp.add_argument(
                 "--reviewer", action="append", default=[], help="only these reviewers (default: every configured one)"
             )
+
+
+_READ_REPLY_HELP = "the reply_id of a to_read reply already read and needing no answer, so it is no longer reported"
 
 
 def _add_chain_review_verbs(add: AddVerb) -> None:
@@ -2023,9 +2019,7 @@ def _add_chain_review_verbs(add: AddVerb) -> None:
     rw.add_argument(
         "--settled", action="append", default=[], metavar="SHA", help="a head the agent already settled or waived"
     )
-    rw.add_argument(
-        "--reviewer", action="append", default=[], help="only these reviewers (default: every configured one)"
-    )
+    rw.add_argument("--read-reply", action="append", default=[], type=int, metavar="ID", help=_READ_REPLY_HELP)
     rw.add_argument("--timeout", type=int, default=5400, help="seconds")
     rw.set_defaults(fn=cmd_review_watch)
     st = add("status")
