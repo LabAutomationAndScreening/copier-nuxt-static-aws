@@ -5,6 +5,7 @@
 # You are welcome to make changes to this file in your repo if they are custom to your project,
 # but if the change should be shared with other projects, please backport it to the template repo.
 # =====================================================================================================
+import os
 import subprocess
 from pathlib import Path
 
@@ -30,7 +31,8 @@ class TestEnsurePnpmMinimumReleaseAgeExcludeViaSubprocess:
     def test_When_pnpm_not_on_path__Then_exits_nonzero_with_error(self, tmp_path: Path, faker: Faker) -> None:
         _ = (tmp_path / "pnpm-workspace.yaml").write_text("packages:\n  - frontend\n", encoding="utf-8")
 
-        result = self._run_script(patterns=faker.name(), target_dir=tmp_path, env={"PATH": ""})
+        # the rest of the environment is kept, so the run is still measured for coverage
+        result = self._run_script(patterns=faker.name(), target_dir=tmp_path, env=os.environ | {"PATH": ""})
 
         assert result.returncode != 0
         assert "pnpm" in result.stdout
