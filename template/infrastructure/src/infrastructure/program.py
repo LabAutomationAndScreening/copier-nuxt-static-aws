@@ -235,6 +235,7 @@ def pulumi_program() -> None:
                     viewer_protocol_policy="redirect-to-https",
                     allowed_methods=["GET", "HEAD"],
                     cached_methods=["GET", "HEAD"],
+                    compress=True,
                     function_associations=function_associations,
                     forwarded_values=cloudfront.DistributionForwardedValuesArgs(
                         query_string=False, cookies=cloudfront.DistributionCookiesArgs(forward="none")
