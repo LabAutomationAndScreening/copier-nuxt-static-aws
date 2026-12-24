@@ -3,7 +3,6 @@ import json
 import logging
 import mimetypes
 import os
-from collections.abc import Sequence
 from pathlib import Path
 
 import pulumi
@@ -18,7 +17,6 @@ from pulumi import Resource
 from pulumi import ResourceOptions
 from pulumi import export
 from pulumi_aws.acm import Certificate
-from pulumi_aws.acm.outputs import CertificateDomainValidationOption
 from pulumi_aws.cloudfront import Function
 from pulumi_aws.iam import GetPolicyDocumentStatementArgs
 from pulumi_aws.iam import GetPolicyDocumentStatementPrincipalArgs
@@ -120,12 +118,6 @@ def _upload_assets_to_s3(*, bucket_id: Output[str], base_dir: Path) -> list[Reso
     return uploads
 
 
-def _extract_host(options: Sequence[CertificateDomainValidationOption]) -> str:
-    record_name = options[0].resource_record_name
-    assert record_name is not None
-    return record_name.removesuffix(f".{RAW_DOMAIN_NAME}.")
-
-
 def pulumi_program() -> None:
     """Execute creating the stack."""
     aws_account_id = get_aws_account_id()
@@ -202,9 +194,10 @@ def pulumi_program() -> None:
                 region="us-east-1",  # ACM certificates for CloudFront must be in us-east-1 (see: https://docs.aws.amazon.com/acm/latest/userguide/acm-services.html#acm-cloudfront)
                 tags=common_tags(),
             )
-            cname_host = certificate.domain_validation_options.apply(_extract_host)
-            export("certificate-cname-host", cname_host)
-            export("certificate-cname-value", certificate.domain_validation_options[0].resource_record_value)
+            # Copied by hand into the DNS record that validates the certificate, which ACM checks again at every renewal.
+            # The name is the full one, so leave off the DNS zone's own name where the DNS provider adds it.
+            export("CERTIFICATE-CNAME-NAME", certificate.domain_validation_options[0].resource_record_name)
+            export("CERTIFICATE-CNAME-VALUE", certificate.domain_validation_options[0].resource_record_value)
             if custom_domain.is_certificate_ready_to_attach:
                 aliases.append(custom_domain.app_hostname)
                 viewer_certificate = cloudfront.DistributionViewerCertificateArgs(  # TODO: determine if this needs to be attached to EVERY distribution, or just a single distribution unrelated to the actual bucket
@@ -268,7 +261,8 @@ def pulumi_program() -> None:
             tags=common_tags_native(),
         )
 
-        export("app-cloudfront-domain-name", app_cloudfront.domain_name)
+        # Copied by hand into the DNS record of each domain name in `aliases`, which stops working if this value changes.
+        export("APP-CLOUDFRONT-DOMAIN-NAME", app_cloudfront.domain_name)
         _ = Command(
             append_resource_suffix("app-cloudfront-invalidation"),
             create=app_cloudfront.id.apply(
