@@ -15,7 +15,7 @@ class CustomDomain:
     certificate_subject_alternative_names: list[str] | None
 
 
-def get_custom_domain(
+def get_custom_domain(  # noqa: PLR0913 # keyword-only, and all but env are each one answer to a template question
     *,
     env: str,
     app_domain_name: str,
