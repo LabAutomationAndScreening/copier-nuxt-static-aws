@@ -143,17 +143,29 @@ app_domain_name:
     type: str
     help: What is the domain name for the application (e.g. app.initech.com)?
 
-attach_acm_cert_to_cloudfront:
+attach_production_acm_cert_to_cloudfront:
     type: bool
-    help: Has the ACM Certificate been fully validated and is ready to attach to the Cloudfront domain? For a new stack, answer no for the first deploy and yes once the certificate shows ISSUED.
+    help: Is the Production ACM Certificate validated (it shows ISSUED) and ready to attach to CloudFront? Answer no for a new stack's first deploy, and for any update that changes the certificate's names, such as a new app_domain_name. Answer yes in a later update, once the certificate shows ISSUED. Until then, the site isn't served from its domain name.
     default: no
 
 redirect_bare_domain_to_app_domain:
     type: bool
     when: "{{ app_domain_name.startswith('www.') }}" # the bare domain is app_domain_name without its leading www., so any other domain has none
-    help: Should the certificate also cover the bare domain (e.g. initech.com for www.initech.com), and CloudFront 301-redirect requests for it to the app domain? Changing this answer replaces the certificate, which CloudFront rejects while it is attached, so change it only in an update where attach_acm_cert_to_cloudfront is no, and re-attach once the new certificate shows ISSUED.
+    help: Should the certificate also cover the bare domain (e.g. initech.com for www.initech.com), and CloudFront 301-redirect requests for it to the app domain? Changing this answer replaces the certificate, which CloudFront rejects while it is attached, so change it only in an update where attach_production_acm_cert_to_cloudfront is no, and re-attach once the new certificate shows ISSUED.
     default: "{{ app_domain_name.startswith('www.') }}"
     validator: "{% if redirect_bare_domain_to_app_domain and not app_domain_name.startswith('www.') %}Only an app_domain_name starting with www. has a bare domain to redirect{% endif %}"
+
+use_staging_custom_domain:
+    type: bool
+    when: "{{ use_staging_environment }}"
+    help: Should Staging be served from its own domain name (staging.initech.com for www.initech.com, or staging.app.initech.com for app.initech.com)? It needs its own ACM Certificate and DNS records. Answer no to serve Staging only from the domain name CloudFront generates, which needs neither.
+    default: no
+
+attach_staging_acm_cert_to_cloudfront:
+    type: bool
+    when: "{{ use_staging_environment and use_staging_custom_domain }}"
+    help: Is the Staging ACM Certificate validated (it shows ISSUED) and ready to attach to CloudFront? Answer no for a new stack's first deploy, and for any update that changes the certificate's names, such as a new app_domain_name. Answer yes in a later update, once the certificate shows ISSUED. Until then, the site isn't served from its domain name.
+    default: no
 
 
 # Questions managed by upstream template

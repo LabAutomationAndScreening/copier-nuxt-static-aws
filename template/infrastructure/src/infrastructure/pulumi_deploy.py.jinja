@@ -1,4 +1,5 @@
-{% raw %}import logging
+{% raw %}# pragma: exclude file # only the deploy script's entry point, which a Pulumi preview runs
+import logging
 
 from ephemeral_pulumi_deploy import run_cli
 from pulumi.automation import ConfigValue
