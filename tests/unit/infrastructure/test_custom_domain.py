@@ -75,7 +75,9 @@ class TestGetCustomDomain:
         "is_issued", [pytest.param(True, id="issued"), pytest.param(False, id="pending-validation")]
     )
     def test_When_production__Then_its_certificate_is_attached_only_once_issued(self, is_issued: bool) -> None:
-        domain = self._get_custom_domain(env="prod", attach_production_acm_cert=is_issued)
+        domain = self._get_custom_domain(
+            env="prod", attach_production_acm_cert=is_issued, attach_staging_acm_cert=not is_issued
+        )
 
         assert domain.is_certificate_ready_to_attach is is_issued
 
@@ -86,7 +88,10 @@ class TestGetCustomDomain:
         self, is_issued: bool
     ) -> None:
         domain = self._get_custom_domain(
-            env="staging", use_staging_custom_domain=True, attach_staging_acm_cert=is_issued
+            env="staging",
+            use_staging_custom_domain=True,
+            attach_staging_acm_cert=is_issued,
+            attach_production_acm_cert=not is_issued,
         )
 
         assert domain.is_certificate_ready_to_attach is is_issued
