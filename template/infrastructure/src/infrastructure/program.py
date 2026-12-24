@@ -188,7 +188,7 @@ def pulumi_program() -> None:
             # certificates are ISSUED.
             certificate = Certificate(
                 append_resource_suffix("certificate"),
-                domain_name=f"*.{RAW_DOMAIN_NAME}",
+                domain_name=custom_domain.certificate_domain_name,
                 subject_alternative_names=custom_domain.certificate_subject_alternative_names,
                 validation_method="DNS",
                 region="us-east-1",  # ACM certificates for CloudFront must be in us-east-1 (see: https://docs.aws.amazon.com/acm/latest/userguide/acm-services.html#acm-cloudfront)

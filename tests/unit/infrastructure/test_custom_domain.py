@@ -50,10 +50,11 @@ class TestGetCustomDomain:
         assert domain is None
 
     @pytest.mark.parametrize("env", [pytest.param("production", id="full-name"), pytest.param("prod", id="short-name")])
-    def test_When_production__Then_the_hostname_is_the_app_domain(self, env: str) -> None:
+    def test_When_production__Then_the_app_domain_is_served_with_a_wildcard_certificate(self, env: str) -> None:
         domain = self._get_custom_domain(env=env, app_domain_name=self.www_domain_name)
 
         assert domain.app_hostname == self.www_domain_name
+        assert domain.certificate_domain_name == f"*.{self.domain_name_without_www}"
 
     def test_When_staging_uses_a_custom_domain_for_an_app_domain_without_www__Then_the_hostname_is_under_the_app_domain(
         self,
@@ -64,12 +65,15 @@ class TestGetCustomDomain:
 
         assert domain.app_hostname == f"staging.{self.domain_name_without_www}"
 
-    def test_When_staging_uses_a_custom_domain_for_a_www_app_domain__Then_staging_takes_the_place_of_www(self) -> None:
+    def test_When_staging_uses_a_custom_domain_for_a_www_app_domain__Then_staging_takes_the_place_of_www_in_the_hostname_and_certificate(
+        self,
+    ) -> None:
         domain = self._get_custom_domain(
             env="staging", app_domain_name=self.www_domain_name, use_staging_custom_domain=True
         )
 
         assert domain.app_hostname == f"staging.{self.domain_name_without_www}"
+        assert domain.certificate_domain_name == f"staging.{self.domain_name_without_www}"
 
     @pytest.mark.parametrize(
         "is_issued", [pytest.param(True, id="issued"), pytest.param(False, id="pending-validation")]
