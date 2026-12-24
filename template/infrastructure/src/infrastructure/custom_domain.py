@@ -1,14 +1,16 @@
-from dataclasses import dataclass
+from pydantic import BaseModel
+from pydantic import ConfigDict
 
 
-@dataclass(frozen=True, kw_only=True)
-class CustomDomain:
+class CustomDomain(BaseModel):
     """The domain names a stack is served from, besides the one CloudFront generates for its distribution.
 
     Production's certificate is for the wildcard `*.<app domain name without www.>`. A wildcard doesn't match the name it
     is built on, so that name is in `certificate_subject_alternative_names` whenever production has to serve it. Any other
     environment's certificate covers only its own hostname, so that its account never holds one valid for production's.
     """
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
     app_hostname: str
     is_certificate_ready_to_attach: bool
