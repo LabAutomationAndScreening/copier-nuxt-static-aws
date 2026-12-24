@@ -110,6 +110,8 @@ class TestGetCustomDomain:
     ) -> None:
         domain = self._get_custom_domain(env="prod", app_domain_name=self.domain_name_without_www)
 
+        assert domain.app_hostname == self.domain_name_without_www
+        assert domain.bare_domain_to_redirect is None
         assert domain.certificate_subject_alternative_names == [self.domain_name_without_www]
 
     def test_Given_redirect_of_the_bare_domain__When_staging_uses_a_custom_domain__Then_the_bare_domain_is_left_to_production(
