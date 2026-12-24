@@ -49,7 +49,7 @@ class TestGetCustomDomain:
 
         assert domain.app_hostname == self.www_domain_name
 
-    def test_Given_app_domain_without_www__When_staging_uses_a_custom_domain__Then_the_hostname_is_under_the_app_domain(
+    def test_When_staging_uses_a_custom_domain_for_an_app_domain_without_www__Then_the_hostname_is_under_the_app_domain(
         self,
     ) -> None:
         domain = self._get_custom_domain(
@@ -58,7 +58,7 @@ class TestGetCustomDomain:
 
         assert domain.app_hostname == f"staging.{self.domain_name_without_www}"
 
-    def test_Given_www_app_domain__When_staging_uses_a_custom_domain__Then_staging_takes_the_place_of_www(self) -> None:
+    def test_When_staging_uses_a_custom_domain_for_a_www_app_domain__Then_staging_takes_the_place_of_www(self) -> None:
         domain = self._get_custom_domain(
             env="staging", app_domain_name=self.www_domain_name, use_staging_custom_domain=True
         )
@@ -105,7 +105,7 @@ class TestGetCustomDomain:
         assert domain.bare_domain_to_redirect is None
         assert domain.certificate_subject_alternative_names is None
 
-    def test_Given_app_domain_without_www__When_production__Then_its_certificate_also_covers_the_app_domain(
+    def test_When_production_serves_an_app_domain_without_www__Then_only_the_app_domain_is_served_and_its_certificate_covers_it(
         self,
     ) -> None:
         domain = self._get_custom_domain(env="prod", app_domain_name=self.domain_name_without_www)
@@ -114,7 +114,7 @@ class TestGetCustomDomain:
         assert domain.bare_domain_to_redirect is None
         assert domain.certificate_subject_alternative_names == [self.domain_name_without_www]
 
-    def test_Given_redirect_of_the_bare_domain__When_staging_uses_a_custom_domain__Then_the_bare_domain_is_left_to_production(
+    def test_When_staging_uses_a_custom_domain_and_the_bare_domain_is_redirected__Then_the_bare_domain_is_left_to_production(
         self,
     ) -> None:
         domain = self._get_custom_domain(
