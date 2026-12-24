@@ -24,10 +24,10 @@ def get_custom_domain(  # noqa: PLR0913 # keyword-only, and all but env are each
     use_staging_custom_domain: bool,
     attach_staging_acm_cert: bool,
 ) -> CustomDomain | None:
-    """Decide which domain names a production or staging stack is served from.
+    """Decide which domain names a stack is served from.
 
-    CloudFront allows a domain name on only one distribution across all AWS accounts, so staging can't share any of
-    production's. Returns None when the stack is only served from the domain name CloudFront generates.
+    CloudFront allows a domain name on only one distribution across all AWS accounts, so no other environment gets any
+    of production's. Returns None when the stack is only served from the domain name CloudFront generates.
     """
     domain_name_without_www = app_domain_name.removeprefix("www.")
     if env.startswith("stag"):
@@ -39,6 +39,8 @@ def get_custom_domain(  # noqa: PLR0913 # keyword-only, and all but env are each
             bare_domain_to_redirect=None,
             certificate_subject_alternative_names=None,
         )
+    if not env.startswith("prod"):
+        return None
     bare_domain_to_redirect: str | None = None
     subject_alternative_names: list[str] | None = None  # None rather than [] so stacks without any see no diff
     if redirect_bare_domain_to_app_domain:

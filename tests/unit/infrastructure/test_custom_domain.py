@@ -44,8 +44,14 @@ class TestGetCustomDomain:
 
         assert domain is None
 
-    def test_When_production__Then_the_hostname_is_the_app_domain(self) -> None:
-        domain = self._get_custom_domain(env="prod", app_domain_name=self.www_domain_name)
+    def test_When_neither_staging_nor_production__Then_there_is_none(self) -> None:
+        domain = self._get_custom_domain(env=self.faker.random_element(["dev", "modl", "test"]))
+
+        assert domain is None
+
+    @pytest.mark.parametrize("env", [pytest.param("production", id="full-name"), pytest.param("prod", id="short-name")])
+    def test_When_production__Then_the_hostname_is_the_app_domain(self, env: str) -> None:
+        domain = self._get_custom_domain(env=env, app_domain_name=self.www_domain_name)
 
         assert domain.app_hostname == self.www_domain_name
 
