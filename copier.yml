@@ -145,7 +145,7 @@ app_domain_name:
 
 attach_production_acm_cert_to_cloudfront:
     type: bool
-    help: Has the Production ACM Certificate been fully validated and is ready to attach to the Cloudfront domain? For a new stack, answer no for the first deploy and yes once the certificate shows ISSUED.
+    help: Is the Production ACM Certificate validated (it shows ISSUED) and ready to attach to CloudFront? Answer no for a new stack's first deploy, and for any update that changes the certificate's names, such as a new app_domain_name. Answer yes in a later update, once the certificate shows ISSUED. Until then, the site isn't served from its domain name.
     default: no
 
 redirect_bare_domain_to_app_domain:
@@ -164,7 +164,7 @@ use_staging_custom_domain:
 attach_staging_acm_cert_to_cloudfront:
     type: bool
     when: "{{ use_staging_environment and use_staging_custom_domain }}"
-    help: Has the Staging ACM Certificate been fully validated and is ready to attach to the Cloudfront domain? For a new stack, answer no for the first deploy and yes once the certificate shows ISSUED.
+    help: Is the Staging ACM Certificate validated (it shows ISSUED) and ready to attach to CloudFront? Answer no for a new stack's first deploy, and for any update that changes the certificate's names, such as a new app_domain_name. Answer yes in a later update, once the certificate shows ISSUED. Until then, the site isn't served from its domain name.
     default: no
 
 

@@ -183,9 +183,9 @@ def pulumi_program() -> None:
         )
         if custom_domain is not None:
             # Changing the certificate's names replaces it, which CloudFront rejects while the new certificate is still
-            # pending validation. So toggle REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN only in a deploy where
-            # ATTACH_PRODUCTION_ACM_CERT_TO_CLOUDFRONT is False, and re-attach in a later deploy once the new certificate
-            # is ISSUED.
+            # pending validation. So change APP_DOMAIN_NAME or REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN only in a deploy where
+            # is_certificate_ready_to_attach is False for every environment, and re-attach in a later deploy once the new
+            # certificates are ISSUED.
             certificate = Certificate(
                 append_resource_suffix("certificate"),
                 domain_name=f"*.{RAW_DOMAIN_NAME}",
