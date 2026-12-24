@@ -158,7 +158,7 @@ redirect_bare_domain_to_app_domain:
 use_staging_custom_domain:
     type: bool
     when: "{{ use_staging_environment }}"
-    help: Should Staging be served from its own domain name (e.g. staging.initech.com for www.initech.com)? It needs its own ACM Certificate and DNS records. Answer no to serve Staging only from the domain name CloudFront generates, which needs neither.
+    help: Should Staging be served from its own domain name (staging.initech.com for www.initech.com, or staging.app.initech.com for app.initech.com)? It needs its own ACM Certificate and DNS records. Answer no to serve Staging only from the domain name CloudFront generates, which needs neither.
     default: no
 
 attach_staging_acm_cert_to_cloudfront:
