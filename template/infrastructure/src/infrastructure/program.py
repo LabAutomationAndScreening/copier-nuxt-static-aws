@@ -200,7 +200,7 @@ def pulumi_program() -> None:
             export("CERTIFICATE-CNAME-VALUE", certificate.domain_validation_options[0].resource_record_value)
             if custom_domain.is_certificate_ready_to_attach:
                 aliases.append(custom_domain.app_hostname)
-                viewer_certificate = cloudfront.DistributionViewerCertificateArgs(  # TODO: determine if this needs to be attached to EVERY distribution, or just a single distribution unrelated to the actual bucket
+                viewer_certificate = cloudfront.DistributionViewerCertificateArgs(
                     acm_certificate_arn=certificate.arn,
                     ssl_support_method="sni-only",
                     minimum_protocol_version="TLSv1.2_2021",
