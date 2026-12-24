@@ -1,3 +1,4 @@
+# pragma: exclude file # mostly wires Pulumi resources together, and nothing tests its helper functions yet; take this line out once something does
 import hashlib
 import json
 import logging

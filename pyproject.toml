@@ -22,7 +22,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     # Specific to this template
-    "pydantic>=2.10.5", # imported by the template code that tests/unit/infrastructure loads
+
 
     # Managed by upstream template
     "pytest>=9.2.0",

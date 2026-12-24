@@ -123,6 +123,39 @@ jobs:
     with:
       python-version: {% endraw %}{{ python_version }}{% raw %}
 
+  unit-test-infrastructure:
+    needs:
+      - check-skip-duplicate
+      - changes
+      - lint
+    if: needs.check-skip-duplicate.outputs.should-run == 'true' && fromJSON(needs.changes.outputs.classes).code # the pulumi jobs need this one, so they are skipped along with it
+    timeout-minutes: {% endraw %}{{ gha_medium_timeout_minutes }}{% raw %}
+    runs-on: {% endraw %}{{ gha_linux_runner }}{% raw %}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@{% endraw %}{{ gha_checkout }}{% raw %}
+        with:
+          persist-credentials: false
+
+      - name: Install latest versions of python packages
+        uses: ./.github/actions/install_deps
+        with:
+          python-version: {% endraw %}{{ python_version }}{% raw %}
+          skip-installing-ssm-plugin-manager: true
+          skip-installing-pulumi-cli: true
+
+      - name: Unit test
+        run: uv --directory=infrastructure run pytest tests/unit --durations=5 --cov-config=../.config/.coveragerc
+
+      - name: Upload test coverage on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@{% endraw %}{{ gha_upload_artifact }}{% raw %}
+        with:
+          name: infrastructure-test-coverage
+          path: infrastructure/coverage-report-pytest
+          if-no-files-found: error
+          retention-days: 5
+
   build-app-frontend:
     needs:
       - check-skip-duplicate
@@ -160,6 +193,7 @@ jobs:
       pull-requests: write # needed to potentially post the preview on the PR as a comment
     needs:
       - build-app-frontend
+      - unit-test-infrastructure
       - check-skip-duplicate
     if: needs.check-skip-duplicate.outputs.should-run == 'true'
     with:
@@ -183,6 +217,7 @@ jobs:
     uses: ./.github/workflows/pulumi-aws.yml
     needs:
       - build-app-frontend
+      - unit-test-infrastructure
       - check-skip-duplicate{% endraw %}{% if use_staging_environment %}{% raw %}
       - pulumi-staging{% endraw %}{% endif %}{% raw %}
     if: needs.check-skip-duplicate.outputs.should-run == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref == 'refs/heads/main')
@@ -217,6 +252,7 @@ jobs:
       - lint{% endraw %}{% if use_staging_environment %}{% raw %}
       - pulumi-staging{% endraw %}{% endif %}{% raw %}
       - build-app-frontend
+      - unit-test-infrastructure
       - pulumi-prod
       - check-skip-duplicate
       - changes
