@@ -28,10 +28,13 @@ from pulumi_aws_native import cloudfront
 from pulumi_aws_native import s3
 from pulumi_command.local import Command
 
+from .custom_domain import get_custom_domain
 from .jinja_constants import APP_DIRECTORY_NAME
 from .jinja_constants import APP_DOMAIN_NAME
-from .jinja_constants import ATTACH_ACM_CERT_TO_CLOUDFRONT
+from .jinja_constants import ATTACH_PRODUCTION_ACM_CERT_TO_CLOUDFRONT
+from .jinja_constants import ATTACH_STAGING_ACM_CERT_TO_CLOUDFRONT
 from .jinja_constants import REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN
+from .jinja_constants import USE_STAGING_CUSTOM_DOMAIN
 
 RAW_DOMAIN_NAME = APP_DOMAIN_NAME.removeprefix("www.")
 
@@ -117,6 +120,12 @@ def _upload_assets_to_s3(*, bucket_id: Output[str], base_dir: Path) -> list[Reso
     return uploads
 
 
+def _extract_host(options: Sequence[CertificateDomainValidationOption]) -> str:
+    record_name = options[0].resource_record_name
+    assert record_name is not None
+    return record_name.removesuffix(f".{RAW_DOMAIN_NAME}.")
+
+
 def pulumi_program() -> None:
     """Execute creating the stack."""
     aws_account_id = get_aws_account_id()
@@ -165,21 +174,13 @@ def pulumi_program() -> None:
 
     all_uploads = _upload_assets_to_s3(bucket_id=app_website_bucket.id, base_dir=static_files_dir)
     if env in PROTECTED_ENVS:
-        # Changing the certificate's names replaces it, which CloudFront rejects while the new certificate is still pending
-        # validation. So toggle REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN only in a deploy where ATTACH_ACM_CERT_TO_CLOUDFRONT is
-        # False, and re-attach in a later deploy once the new certificate is ISSUED.
-        subject_alternative_names: list[str] | None = (
-            None  # None rather than [] so stacks without the redirect see no diff
-        )
-        if REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN:
-            subject_alternative_names = [RAW_DOMAIN_NAME]
-        certificate = Certificate(
-            append_resource_suffix("certificate"),
-            domain_name=f"*.{RAW_DOMAIN_NAME}",
-            subject_alternative_names=subject_alternative_names,
-            validation_method="DNS",
-            region="us-east-1",  # ACM certificates for CloudFront must be in us-east-1 (see: https://docs.aws.amazon.com/acm/latest/userguide/acm-services.html#acm-cloudfront)
-            tags=common_tags(),
+        custom_domain = get_custom_domain(
+            env=env,
+            app_domain_name=APP_DOMAIN_NAME,
+            redirect_bare_domain_to_app_domain=REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN,
+            attach_production_acm_cert=ATTACH_PRODUCTION_ACM_CERT_TO_CLOUDFRONT,
+            use_staging_custom_domain=USE_STAGING_CUSTOM_DOMAIN,
+            attach_staging_acm_cert=ATTACH_STAGING_ACM_CERT_TO_CLOUDFRONT,
         )
         origin_id = "S3OriginMyBucket"
         origin_domain = app_website_bucket.website_url.apply(lambda full_url: full_url.removeprefix("http://"))
@@ -188,30 +189,46 @@ def pulumi_program() -> None:
         function_associations: list[cloudfront.DistributionFunctionAssociationArgs] | None = (
             None  # None rather than [] so stacks without the redirect see no diff
         )
-        bare_domain_redirect: Function | None = None
-        if REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN:
-            bare_domain_redirect = Function(
-                append_resource_suffix("bare-domain-redirect"),
-                name=append_resource_suffix("bare-domain-redirect"),
-                runtime="cloudfront-js-2.0",
-                comment="Redirects the bare domain to the app domain",
-                code=f"var BARE_DOMAIN = {json.dumps(RAW_DOMAIN_NAME)};\nvar APP_DOMAIN = {json.dumps(APP_DOMAIN_NAME)};\n{BARE_DOMAIN_REDIRECT_FUNCTION_BODY}",
-                publish=True,
+        if custom_domain is not None:
+            # Changing the certificate's names replaces it, which CloudFront rejects while the new certificate is still
+            # pending validation. So toggle REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN only in a deploy where
+            # ATTACH_PRODUCTION_ACM_CERT_TO_CLOUDFRONT is False, and re-attach in a later deploy once the new certificate
+            # is ISSUED.
+            certificate = Certificate(
+                append_resource_suffix("certificate"),
+                domain_name=f"*.{RAW_DOMAIN_NAME}",
+                subject_alternative_names=custom_domain.certificate_subject_alternative_names,
+                validation_method="DNS",
+                region="us-east-1",  # ACM certificates for CloudFront must be in us-east-1 (see: https://docs.aws.amazon.com/acm/latest/userguide/acm-services.html#acm-cloudfront)
+                tags=common_tags(),
             )
-        if ATTACH_ACM_CERT_TO_CLOUDFRONT:
-            aliases.append(APP_DOMAIN_NAME)
-            if bare_domain_redirect is not None:
-                aliases.append(RAW_DOMAIN_NAME)
-                function_associations = [
-                    cloudfront.DistributionFunctionAssociationArgs(
-                        event_type="viewer-request", function_arn=bare_domain_redirect.arn
-                    )
-                ]
-            viewer_certificate = cloudfront.DistributionViewerCertificateArgs(  # TODO: determine if this needs to be attached to EVERY distribution, or just a single distribution unrelated to the actual bucket
-                acm_certificate_arn=certificate.arn,
-                ssl_support_method="sni-only",
-                minimum_protocol_version="TLSv1.2_2021",
-            )
+            cname_host = certificate.domain_validation_options.apply(_extract_host)
+            export("certificate-cname-host", cname_host)
+            export("certificate-cname-value", certificate.domain_validation_options[0].resource_record_value)
+            bare_domain_redirect: Function | None = None
+            if custom_domain.bare_domain_to_redirect is not None:
+                bare_domain_redirect = Function(
+                    append_resource_suffix("bare-domain-redirect"),
+                    name=append_resource_suffix("bare-domain-redirect"),
+                    runtime="cloudfront-js-2.0",
+                    comment="Redirects the bare domain to the app domain",
+                    code=f"var BARE_DOMAIN = {json.dumps(custom_domain.bare_domain_to_redirect)};\nvar APP_DOMAIN = {json.dumps(custom_domain.app_hostname)};\n{BARE_DOMAIN_REDIRECT_FUNCTION_BODY}",
+                    publish=True,
+                )
+            if custom_domain.is_certificate_ready_to_attach:
+                aliases.append(custom_domain.app_hostname)
+                if bare_domain_redirect is not None:
+                    aliases.append(RAW_DOMAIN_NAME)
+                    function_associations = [
+                        cloudfront.DistributionFunctionAssociationArgs(
+                            event_type="viewer-request", function_arn=bare_domain_redirect.arn
+                        )
+                    ]
+                viewer_certificate = cloudfront.DistributionViewerCertificateArgs(  # TODO: determine if this needs to be attached to EVERY distribution, or just a single distribution unrelated to the actual bucket
+                    acm_certificate_arn=certificate.arn,
+                    ssl_support_method="sni-only",
+                    minimum_protocol_version="TLSv1.2_2021",
+                )
         app_cloudfront = cloudfront.Distribution(
             append_resource_suffix("app"),
             distribution_config=cloudfront.DistributionConfigArgs(
@@ -262,12 +279,3 @@ def pulumi_program() -> None:
             ),
             opts=ResourceOptions(depends_on=all_uploads),
         )
-
-        def _extract_host(options: Sequence[CertificateDomainValidationOption]) -> str:
-            record_name = options[0].resource_record_name
-            assert record_name is not None
-            return record_name.removesuffix(f".{RAW_DOMAIN_NAME}.")
-
-        cname_host = certificate.domain_validation_options.apply(_extract_host)
-        export("certificate-cname-host", cname_host)
-        export("certificate-cname-value", certificate.domain_validation_options[0].resource_record_value)
