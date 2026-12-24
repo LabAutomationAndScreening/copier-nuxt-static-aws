@@ -205,7 +205,13 @@ def pulumi_program() -> None:
             cname_host = certificate.domain_validation_options.apply(_extract_host)
             export("certificate-cname-host", cname_host)
             export("certificate-cname-value", certificate.domain_validation_options[0].resource_record_value)
-            bare_domain_redirect: Function | None = None
+            if custom_domain.is_certificate_ready_to_attach:
+                aliases.append(custom_domain.app_hostname)
+                viewer_certificate = cloudfront.DistributionViewerCertificateArgs(  # TODO: determine if this needs to be attached to EVERY distribution, or just a single distribution unrelated to the actual bucket
+                    acm_certificate_arn=certificate.arn,
+                    ssl_support_method="sni-only",
+                    minimum_protocol_version="TLSv1.2_2021",
+                )
             if custom_domain.bare_domain_to_redirect is not None:
                 bare_domain_redirect = Function(
                     append_resource_suffix("bare-domain-redirect"),
@@ -215,20 +221,13 @@ def pulumi_program() -> None:
                     code=f"var BARE_DOMAIN = {json.dumps(custom_domain.bare_domain_to_redirect)};\nvar APP_DOMAIN = {json.dumps(custom_domain.app_hostname)};\n{BARE_DOMAIN_REDIRECT_FUNCTION_BODY}",
                     publish=True,
                 )
-            if custom_domain.is_certificate_ready_to_attach:
-                aliases.append(custom_domain.app_hostname)
-                if bare_domain_redirect is not None:
-                    aliases.append(RAW_DOMAIN_NAME)
+                if custom_domain.is_certificate_ready_to_attach:
+                    aliases.append(custom_domain.bare_domain_to_redirect)
                     function_associations = [
                         cloudfront.DistributionFunctionAssociationArgs(
                             event_type="viewer-request", function_arn=bare_domain_redirect.arn
                         )
                     ]
-                viewer_certificate = cloudfront.DistributionViewerCertificateArgs(  # TODO: determine if this needs to be attached to EVERY distribution, or just a single distribution unrelated to the actual bucket
-                    acm_certificate_arn=certificate.arn,
-                    ssl_support_method="sni-only",
-                    minimum_protocol_version="TLSv1.2_2021",
-                )
         app_cloudfront = cloudfront.Distribution(
             append_resource_suffix("app"),
             distribution_config=cloudfront.DistributionConfigArgs(
