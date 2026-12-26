@@ -1,5 +1,5 @@
 # Changes here will be overwritten by Copier
-_commit: v0.4.81-1-ga2f6ad977
+_commit: v0.4.82-4-g9ef2596a2
 _src_path: gh:LabAutomationAndScreening/copier-base-template.git
 copier_answers_directory: .config
 description: Template for creating a Static Website using Nuxt frontend hosted on
