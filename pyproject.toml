@@ -29,7 +29,7 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-randomly>=5.1.0",
     "faker>=40.63.0",
-    "pyrefly==1.4.0",
+    "pyrefly==1.5.3",
     "copier==9.19.1",
 ]
 
